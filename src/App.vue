@@ -100,6 +100,18 @@
                 class="search-input"
               />
             </div>
+            <div class="import-container">
+              <input
+                type="file"
+                id="importFile"
+                accept=".json"
+                @change="importTemplate"
+                class="import-input"
+                style="display: none"
+              />
+              <button @click="() => document.getElementById('importFile').click()" class="btn-import">
+              </button>
+            </div>
           </div>          <!-- 模板列表表格 -->
           <table class="data-table" v-if="templates.length > 0">
             <thead>
@@ -117,7 +129,11 @@
                 <td>{{ template.description || '暂无描述' }}</td>
                 <td>{{ formatDate(template.createdAt) }}</td>
                 <td>
-                  <button @click="deleteTemplate(template.id)" class="btn-small-danger">删除</button>
+                  <div class="button-group-inline">
+                    <button @click="editTemplate(template)" class="btn-small-primary">编辑</button>
+                    <button @click="exportTemplate(template)" class="btn-small-secondary">导出</button>
+                    <button @click="deleteTemplate(template.id)" class="btn-small-danger">删除</button>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -256,26 +272,112 @@ function deleteBtn() {
 }
 
 
+function editTemplate(template) {
+  currentTemplate.id = template.id
+  currentTemplate.name = template.name
+  currentTemplate.description = template.description
+  currentTemplate.fields = [...template.fields]
+  currentTemplate.createdAt = template.createdAt
+}
+
 function deleteTemplate(id) {
   if (!confirm('确定要删除该模板吗?')) return
   templates.value = templates.value.filter(t => t.id !== id)
   localStorage.setItem('templates', JSON.stringify(templates.value))
+
+  // 如果删除的是当前模板，重置表单
+  if (currentTemplate.id === id) {
+    resetTemplate()
+  }
 }
 
-// 切换模板状态
+// 导出模板
+function exportTemplate(template) {
+  const data = JSON.stringify(template, null, 2)
+  const blob = new Blob([data], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${template.name}_template.json`
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+}
+
+// 导入模板
+async function importTemplate(event) {
+  const file = event.target.files[0]
+  if (!file) return
+
+  try {
+    const text = await file.text()
+    const template = JSON.parse(text)
+
+    // 验证模板格式
+    if (!template.name || !Array.isArray(template.fields)) {
+      throw new Error('无效的模板格式')
+    }
+
+    // 生成新的ID和创建时间
+    template.id = Date.now().toString()
+    template.createdAt = new Date().toISOString()
+
+    templates.value.push(template)
+    localStorage.setItem('templates', JSON.stringify(templates.value))
+    alert('导入成功')
+  } catch (error) {
+    alert('导入失败：' + error.message)
+  }
+
+  // 重置文件输入
+  event.target.value = ''
+}
 
 
 // ========== 格式转换函数 ==========
 function convertToYAML(){
   let yaml = `name: ${currentTemplate.name}\n`
+  if (currentTemplate.description) {
+    yaml += `description: ${currentTemplate.description}\n`
+  }
   yaml += `fields:\n`
+  currentTemplate.fields.forEach(field => {
+    yaml += `  - name: ${field.name}\n`
+    yaml += `    type: ${field.type}\n`
+  })
   return yaml
 }
 
 function convertToXML() {
   let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`
-  xml += `<template>\n  <fields>\n`
+  xml += `<template>\n`
+  xml += `  <name>${escapeXml(currentTemplate.name)}</name>\n`
+  if (currentTemplate.description) {
+    xml += `  <description>${escapeXml(currentTemplate.description)}</description>\n`
+  }
+  xml += `  <fields>\n`
+  currentTemplate.fields.forEach(field => {
+    xml += `    <field>\n`
+    xml += `      <name>${escapeXml(field.name)}</name>\n`
+    xml += `      <type>${escapeXml(field.type)}</type>\n`
+    xml += `    </field>\n`
+  })
+  xml += `  </fields>\n`
+  xml += `</template>`
   return xml
+}
+
+// 用于XML特殊字符转义
+function escapeXml(str) {
+  const entities = {
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&apos;'
+  }
+  return str.replace(/[&<>"']/g, char => entities[char] || char)
 }
 
 function convertToProtobuf() {
@@ -285,17 +387,62 @@ function convertToProtobuf() {
     boolean: 'bool',
     date: 'string',
     array: 'repeated string',
-    object: 'string'
+    object: 'message'
   }
 
   let proto = `syntax = "proto3";\n\n`
-  proto += `message ${ (currentTemplate.name || 'Message').replace(/[^a-zA-Z0-9]/g, '') } {\n`
+  // 添加包名和服务描述
+  proto += `package ${sanitizeProtoIdentifier(currentTemplate.name.toLowerCase())};\n\n`
+
+  // 添加文件选项和描述
+  if (currentTemplate.description) {
+    proto += `// ${currentTemplate.description.split('\n').join('\n// ')}\n\n`
+  }
+
+  // 消息定义
+  proto += `message ${sanitizeProtoIdentifier(currentTemplate.name || 'Template')} {\n`
   currentTemplate.fields.forEach((field, index) => {
+    // 添加字段注释
+    proto += `  // ${field.name} 字段\n`
     const protoType = typeMapping[field.type] || 'string'
-    proto += `  ${protoType} ${field.name} = ${index + 1};\n`
+    const fieldName = sanitizeProtoIdentifier(field.name)
+
+    if (field.type === 'object') {
+      // 为对象类型创建嵌套消息
+      proto += `  ${capitalizeFirstLetter(fieldName)}Message ${fieldName} = ${index + 1};\n`
+    } else {
+      proto += `  ${protoType} ${fieldName} = ${index + 1};\n`
+    }
   })
   proto += `}\n`
+
+  // 为对象类型字段添加嵌套消息定义
+  const objectFields = currentTemplate.fields.filter(f => f.type === 'object')
+  if (objectFields.length > 0) {
+    proto += '\n// 嵌套消息定义\n'
+    objectFields.forEach(field => {
+      const messageName = capitalizeFirstLetter(sanitizeProtoIdentifier(field.name))
+      proto += `message ${messageName}Message {\n  string value = 1;\n}\n`
+    })
+  }
+
   return proto
+}
+
+// 辅助函数：确保标识符符合 protobuf 规范
+function sanitizeProtoIdentifier(str) {
+  // 移除非法字符，保留字母、数字和下划线
+  let sanitized = str.replace(/[^a-zA-Z0-9_]/g, '_')
+  // 确保不以数字开头
+  if (/^\d/.test(sanitized)) {
+    sanitized = '_' + sanitized
+  }
+  return sanitized
+}
+
+// 辅助函数：首字母大写
+function capitalizeFirstLetter(str) {
+  return str.charAt(0).toUpperCase() + str.slice(1)
 }
 
 // ========== 预览控制（集中在中间面板） ==========
@@ -525,7 +672,7 @@ textarea.input-field {
   font-size: 13px;
   line-height: 1.5;
   overflow: auto;
-  max-height: 500px;
+  max-height: 600px;
 }
 
 /* ========== 筛选工具栏样式 ========== */
@@ -631,6 +778,66 @@ textarea.input-field {
   text-align: center;
   color: #718096;
   font-size: 14px;
+}
+
+/* ========== 按钮组样式 ========== */
+.button-group-inline {
+  display: flex;
+  gap: 8px;
+}
+
+.btn-small-primary,
+.btn-small-secondary,
+.btn-small-danger {
+  padding: 4px 8px;
+  border: none;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.btn-small-primary {
+  background: #4299e1;
+  color: white;
+}
+
+.btn-small-secondary {
+  background: #718096;
+  color: white;
+}
+
+.btn-small-danger {
+  background: #f56565;
+  color: white;
+}
+
+.btn-small-primary:hover,
+.btn-small-secondary:hover,
+.btn-small-danger:hover {
+  opacity: 0.9;
+  transform: translateY(-1px);
+}
+
+/* ========== 导入按钮样式 ========== */
+.import-container {
+  margin-left: 16px;
+}
+
+.btn-import {
+  padding: 8px 16px;
+  background: #48bb78;
+  color: white;
+  border: none;
+  border-radius: 6px;
+  font-size: 14px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.btn-import:hover {
+  background: #38a169;
+  transform: translateY(-1px);
 }
 
 </style>
